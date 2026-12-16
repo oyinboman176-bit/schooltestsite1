@@ -11,6 +11,7 @@ const avatarTones = {
 
 const routeItems = [
   ["home", "Home", "H"],
+  ["voting", "Voting", "V"],
   ["discover", "Discover", "D"],
   ["communities", "Communities", "C"],
   ["notifications", "Updates", "U"],
@@ -345,6 +346,15 @@ function createSeedState() {
       },
     ],
     sessionUserId: "u1",
+    voting: {
+      elections: [],
+      positions: [],
+      candidates: [],
+      loading: true,
+      error: "",
+      selectedElectionId: "",
+      votedElectionIds: [],
+    },
   };
 }
 
@@ -352,7 +362,19 @@ function loadState() {
   try {
     const stored = JSON.parse(localStorage.getItem(STORAGE_KEY));
     if (stored && Array.isArray(stored.users) && Array.isArray(stored.posts)) {
-      return stored;
+      return {
+        ...stored,
+        voting: {
+          elections: [],
+          positions: [],
+          candidates: [],
+          loading: true,
+          error: "",
+          selectedElectionId: "",
+          votedElectionIds: [],
+          ...(stored.voting || {}),
+        },
+      };
     }
   } catch (error) {
     console.warn("Campusly local data could not be read.", error);
@@ -375,8 +397,100 @@ let ui = {
 
 const app = document.querySelector("#app");
 
+const cloud = (() => {
+  const config = window.CAMPUSLY_CONFIG;
+  if (!config?.appwriteProjectId || !window.Appwrite) return null;
+  const client = new Appwrite.Client()
+    .setEndpoint(config.appwriteEndpoint)
+    .setProject(config.appwriteProjectId);
+  return {
+    config,
+    account: new Appwrite.Account(client),
+    tables: new Appwrite.TablesDB(client),
+    ID: Appwrite.ID,
+  };
+})();
+
 function saveState() {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+}
+
+function cloudTable(name) {
+  return cloud?.config?.appwriteTables?.[name] || "";
+}
+
+function cloudErrorMessage(error) {
+  return error?.message || "Appwrite could not be reached. Check the table permissions and deployment settings.";
+}
+
+function ensureCloudProfile(authUser, profile = {}) {
+  if (!authUser?.$id) return null;
+  let user = userById(authUser.$id);
+  const name = profile.name || authUser.name || authUser.email?.split("@")[0] || "Student";
+  if (!user) {
+    user = {
+      id: authUser.$id,
+      name,
+      email: authUser.email || "",
+      institutionId: profile.institutionId || "i1",
+      department: profile.department || state.departments[0],
+      level: profile.level || state.levels[0],
+      bio: "New to Campusly and ready to meet the campus community.",
+      initials: name.split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join("").toUpperCase() || "CU",
+      tone: "teal",
+      role: "student",
+      verified: Boolean(authUser.emailVerification),
+      connections: [],
+      communities: [],
+      blocked: [],
+      joinedAt: Date.now(),
+    };
+    state.users.push(user);
+  }
+  state.sessionUserId = user.id;
+  return user;
+}
+
+async function refreshCloudSession() {
+  if (!cloud || cloud.config.useCloudAuth === false) return null;
+  try {
+    const authUser = await cloud.account.get();
+    ensureCloudProfile(authUser);
+    saveState();
+    return authUser;
+  } catch {
+    return null;
+  }
+}
+
+async function refreshVotingData() {
+  if (!cloud) {
+    state.voting.loading = false;
+    state.voting.error = "Cloud configuration is missing. Add config.js before deploying.";
+    return;
+  }
+  state.voting.loading = true;
+  state.voting.error = "";
+  render();
+  try {
+    const databaseId = cloud.config.appwriteDatabaseId;
+    const [elections, positions, candidates] = await Promise.all([
+      cloud.tables.listRows({ databaseId, tableId: cloudTable("elections") }),
+      cloud.tables.listRows({ databaseId, tableId: cloudTable("positions") }),
+      cloud.tables.listRows({ databaseId, tableId: cloudTable("candidates") }),
+    ]);
+    state.voting.elections = elections.rows || [];
+    state.voting.positions = positions.rows || [];
+    state.voting.candidates = candidates.rows || [];
+    if (!state.voting.selectedElectionId && state.voting.elections[0]) {
+      state.voting.selectedElectionId = state.voting.elections[0].$id;
+    }
+  } catch (error) {
+    state.voting.error = cloudErrorMessage(error);
+  } finally {
+    state.voting.loading = false;
+    render();
+  }
 }
 
 function currentUser() {
@@ -492,6 +606,8 @@ function render() {
 
 function routeMarkup() {
   switch (ui.route) {
+    case "voting":
+      return votingMarkup();
     case "discover":
       return discoverMarkup();
     case "communities":
@@ -506,6 +622,24 @@ function routeMarkup() {
     default:
       return homeMarkup();
   }
+}
+
+function votingMarkup() {
+  const elections = state.voting.elections || [];
+  const selected = elections.find((item) => item.$id === state.voting.selectedElectionId) || elections[0];
+  const voted = selected && state.voting.votedElectionIds.includes(selected.$id);
+  const positions = selected ? state.voting.positions.filter((item) => item.electionId === selected.$id) : [];
+  const status = String(selected?.status || "").toLowerCase();
+  const open = ["open", "active", "published"].includes(status);
+
+  return `<section class="page">
+    ${flashMarkup()}
+    ${pageTitle("School voting", "Secure campus elections", `<button class="button secondary compact" data-action="refresh-voting" type="button">Refresh</button>`)}
+    ${state.voting.error ? `<section class="notice warning"><h3>Voting data could not load</h3><p>${escapeHTML(state.voting.error)}</p><p class="field-note">Confirm that authenticated users have read access to the elections, positions, and candidates tables.</p></section>` : ""}
+    ${state.voting.loading ? `<section class="empty-state"><div class="empty-symbol">V</div><h2>Loading elections</h2><p>Connecting to the Appwrite voting database.</p></section>` : ""}
+    ${!state.voting.loading && !elections.length ? emptyMarkup("No election is published yet", "Once an election row is added to Appwrite, it will appear here automatically.") : ""}
+    ${elections.length ? `<section class="voting-layout"><aside class="panel election-list"><div class="section-heading"><h2>Available elections</h2><span class="meta">${elections.length}</span></div>${elections.map((election) => `<button class="election-option ${election.$id === selected?.$id ? "selected" : ""}" data-action="select-election" data-id="${escapeHTML(election.$id)}" type="button"><strong>${escapeHTML(election.name || "Untitled election")}</strong><span>${escapeHTML(election.status || "Draft")}</span></button>`).join("")}</aside><div class="panel voting-panel">${selected ? `<div class="section-heading"><div><p class="eyebrow">${escapeHTML(selected.status || "Election")}</p><h2>${escapeHTML(selected.name || "Campus election")}</h2></div><span class="tag ${open ? "teal" : "gold"}">${open ? "Open" : "Not open"}</span></div>${selected.description ? `<p class="subtle-copy">${escapeHTML(selected.description)}</p>` : ""}${voted ? `<section class="notice"><h3>Vote recorded</h3><p>Your participation for this election has already been recorded on this device.</p></section>` : positions.length ? `<form id="vote-form" data-election-id="${escapeHTML(selected.$id)}"><div class="vote-groups">${positions.map((position) => { const candidates = state.voting.candidates.filter((candidate) => candidate.positionId === position.$id && candidate.electionId === selected.$id && candidate.approved !== false); return `<fieldset class="vote-group"><legend>${escapeHTML(position.name || "Position")}</legend>${candidates.length ? candidates.map((candidate) => `<label class="candidate-option"><input type="radio" name="vote-${escapeHTML(position.$id)}" value="${escapeHTML(candidate.$id)}" /><span><strong>${escapeHTML(candidate.name || "Candidate")}</strong><small>${escapeHTML([candidate.department, candidate.level].filter(Boolean).join(" · "))}</small>${candidate.manifesto ? `<small>${escapeHTML(candidate.manifesto).slice(0, 180)}</small>` : ""}</span></label>`).join("") : `<p class="field-note">No approved candidates have been added for this position.</p>`}</fieldset>`; }).join("")}</div><button class="button primary" type="submit" ${open ? "" : "disabled"}>Submit vote</button></form>` : emptyMarkup("Positions are not ready", "Add positions and approved candidates in Appwrite before opening this election.")}` : ""}</div></section>` : ""}
+  </section>`;
 }
 
 function pageTitle(title, eyebrow, right = "") {
@@ -865,10 +999,21 @@ function handleClick(event) {
       persistAndRender();
       break;
     case "logout":
+      if (cloud) void cloud.account.deleteSession("current").catch(() => {});
       state.sessionUserId = null;
       ui.route = "home";
       setFlash("Signed out", "Your local demo session has ended.");
       persistAndRender();
+      break;
+    case "refresh-voting":
+      void refreshVotingData();
+      break;
+    case "select-election":
+      state.voting.selectedElectionId = id;
+      render();
+      break;
+    case "cast-vote":
+      void castVote(button.closest("form"));
       break;
     case "create-focus":
       if (!requireUser()) return;
@@ -969,7 +1114,10 @@ function handleSubmit(event) {
     submitProfile(form);
   } else if (form.id === "auth-form") {
     event.preventDefault();
-    submitAuth(form);
+    void submitAuth(form);
+  } else if (form.id === "vote-form") {
+    event.preventDefault();
+    void castVote(form);
   }
 }
 
@@ -1038,10 +1186,37 @@ function submitProfile(form) {
   persistAndRender();
 }
 
-function submitAuth(form) {
+async function submitAuth(form) {
   const values = new FormData(form);
   const mode = form.dataset.mode;
   const email = String(values.get("email") || "").trim().toLowerCase();
+  const password = String(values.get("password") || "");
+
+  if (cloud && cloud.config.useCloudAuth !== false) {
+    try {
+      if (mode === "login") {
+        await cloud.account.createEmailPasswordSession({ email, password });
+      } else {
+        await cloud.account.create({ userId: cloud.ID.unique(), email, password, name: String(values.get("name") || "").trim() });
+        await cloud.account.createEmailPasswordSession({ email, password });
+      }
+      const authUser = await cloud.account.get();
+      ensureCloudProfile(authUser, {
+        department: String(values.get("department") || state.departments[0]),
+        level: String(values.get("level") || state.levels[0]),
+        institutionId: String(values.get("institutionId") || "i1"),
+      });
+      ui.authOpen = false;
+      ui.authError = "";
+      setFlash(mode === "login" ? "Welcome back" : "Account created", `Signed in as ${authUser.name || authUser.email}.`);
+      persistAndRender();
+    } catch (error) {
+      ui.authError = cloudErrorMessage(error);
+      render();
+    }
+    return;
+  }
+
   if (mode === "login") {
     const user = state.users.find((item) => item.email.toLowerCase() === email);
     if (!user) {
@@ -1090,6 +1265,62 @@ function submitAuth(form) {
   ui.authError = "";
   setFlash("Account created", "Your student profile is ready to personalize.");
   persistAndRender();
+}
+
+async function castVote(form) {
+  const user = requireUser();
+  if (!user || !form) return;
+  const electionId = String(form.dataset.electionId || "");
+  const selectedCandidates = Array.from(form.querySelectorAll("input[type=radio]:checked"));
+  if (!electionId || !selectedCandidates.length) {
+    setFlash("Choose a candidate", "Select one candidate for at least one position before submitting.", "warning");
+    render();
+    return;
+  }
+  if (!cloud) {
+    setFlash("Voting is not connected", "Add the Appwrite configuration before submitting a vote.", "warning");
+    return;
+  }
+  if (state.voting.votedElectionIds.includes(electionId)) {
+    setFlash("Vote already recorded", "This account has already submitted a vote for this election.", "warning");
+    return;
+  }
+
+  const databaseId = cloud.config.appwriteDatabaseId;
+  const ballotId = cloud.ID.unique();
+  const ballotToken = cloud.ID.unique();
+  const receiptCode = `CAMP-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+  const submittedAt = new Date().toISOString();
+
+  try {
+    await cloud.tables.createRow({
+      databaseId,
+      tableId: cloudTable("ballots"),
+      rowId: ballotId,
+      data: { electionId, ballotToken, receiptCode, status: "submitted", submittedAt },
+    });
+    for (const input of selectedCandidates) {
+      const positionId = input.name.replace(/^vote-/, "");
+      await cloud.tables.createRow({
+        databaseId,
+        tableId: cloudTable("votes"),
+        rowId: cloud.ID.unique(),
+        data: { electionId, ballotId, positionId, candidateId: input.value, createdAt: submittedAt },
+      });
+    }
+    await cloud.tables.createRow({
+      databaseId,
+      tableId: cloudTable("participation"),
+      rowId: cloud.ID.unique(),
+      data: { electionId, userId: user.id, ballotId, receiptCode, submittedAt },
+    });
+    state.voting.votedElectionIds.push(electionId);
+    setFlash("Vote submitted", `Your receipt is ${receiptCode}. Keep it for your records.`);
+    persistAndRender();
+  } catch (error) {
+    setFlash("Vote could not be submitted", cloudErrorMessage(error), "warning");
+    render();
+  }
 }
 
 function toggleLike(postId) {
@@ -1226,4 +1457,5 @@ render();
 window.setTimeout(() => {
   ui.loading = false;
   render();
+  void refreshCloudSession().then(() => refreshVotingData());
 }, 450);

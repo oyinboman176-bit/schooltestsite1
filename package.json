@@ -2,6 +2,7 @@
   "name": "campusly-prototype",
   "version": "1.0.0",
   "private": true,
+  "type": "module",
   "description": "Self-contained Campusly college community prototype",
   "scripts": {
     "start": "python3 -m http.server 5173 --bind 127.0.0.1"
